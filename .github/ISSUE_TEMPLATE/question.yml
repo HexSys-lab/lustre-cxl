@@ -1,0 +1,17 @@
+name: Usage or reproducibility question
+description: Ask about building, running, or reproducing an experiment.
+title: "[Question] "
+body:
+  - type: input
+    id: revision
+    attributes:
+      label: LuX commit or release
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Describe the task, your environment, and what you have already tried. Remove private information.
+    validations:
+      required: true

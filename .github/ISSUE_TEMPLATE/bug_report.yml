@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a build, runtime, or correctness problem in LuX.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "Remove credentials, private addresses, and sensitive paths from logs. Report vulnerabilities privately using the Security tab."
+  - type: input
+    id: revision
+    attributes:
+      label: LuX commit or release
+      description: Run git rev-parse HEAD in your checkout.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, kernel, OpenZFS, compiler, node roles, and relevant hardware/configuration.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest useful example and commands.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      render: text

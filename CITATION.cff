@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+type: software
+message: "If you use LuX, please cite this artifact and identify the commit or release used."
+title: "LuX: Coordinating File System Metadata through Shared CXL Memory"
+authors:
+  - family-names: "Martin Grande"
+    given-names: "Alvaro"
+    affiliation: "College of William & Mary"
+  - family-names: "Zhang"
+    given-names: "Duo"
+    affiliation: "SK hynix"
+  - family-names: "Min"
+    given-names: "Younghoon"
+    affiliation: "SK hynix"
+  - family-names: "Kim"
+    given-names: "Jongryool"
+    affiliation: "SK hynix"
+  - family-names: "Wan"
+    given-names: "Lipeng"
+    affiliation: "Georgia State University"
+  - family-names: "Ren"
+    given-names: "Jie"
+    affiliation: "College of William & Mary"
+repository-code: "https://github.com/HexSys-lab/lustre-cxl"
+url: "https://github.com/HexSys-lab/lustre-cxl"
+keywords:
+  - CXL
+  - Lustre
+  - distributed file systems
+  - metadata
+  - shared memory
