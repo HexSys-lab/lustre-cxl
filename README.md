@@ -51,7 +51,7 @@ This is a full Lustre source tree containing the LuX changes.
 | --- | --- |
 | [`lustre/obdclass/cxl_xattr.c`](lustre/obdclass/cxl_xattr.c) | Shared metadata cache, directory-entry records, path resolver, publication controls, and counters. |
 | [`lustre/include/cxl_xattr.h`](lustre/include/cxl_xattr.h) | Record formats and interfaces for shared xattrs, attributes, and directory entries. |
-| [`lustre/obdclass/fid_cxl_alloc.c`](lustre/obdclass/fid_cxl_alloc.c) | CXL memory mapping and allocation, plus DRAM test/fallback paths. |
+| [`lustre/obdclass/fid_cxl_alloc.c`](lustre/obdclass/fid_cxl_alloc.c) | CXL memory mapping and allocation, plus DRAM fallback paths. |
 | [`lustre/include/cacheline.h`](lustre/include/cacheline.h) | Cache-maintenance and ordering helpers. |
 | [`lustre/mdt/mdt_handler.c`](lustre/mdt/mdt_handler.c) | MDT request handling for whole-path resolution. |
 | [`lustre/osd-zfs/osd_cxl_wal.c`](lustre/osd-zfs/osd_cxl_wal.c) and [header](lustre/osd-zfs/osd_cxl_wal.h) | Per-MDT log regions, append/trim operations, record validation, and recovery counters. |
