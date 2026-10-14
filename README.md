@@ -23,6 +23,8 @@ The full LuX configuration combines two complementary mechanisms:
 | **Shared metadata and whole-path resolution** | Metadata owners publish records in shared CXL memory. A resolving MDS reads the records needed to walk a path across metadata partitions. | Reduce intermediate owner RPCs when the required records are available and valid. |
 | **Private metadata redo logs** | Each metadata target (MDT) has a separate CXL-resident log. The OSD-ZFS synchronization path appends attribute records before the ZFS transaction group commits. | Allow synchronous metadata updates to complete before the backend storage transaction commits, under the paper's persistence model. |
 
+![LuX architecture showing shared CXL metadata and MDS WAL](Documentation/lux-architecture-white.png)
+
 The paper's design keeps the existing MDS owner as the writer of each shared record. It targets devices without inter-host hardware cache coherence or reliable cross-host atomic operations, using explicit cache maintenance and reader validation. The system retains Lustre's metadata ownership and storage backend; shared records accelerate reads, while private logs decouple acknowledgement from backend commit.
 
 ## Paper
@@ -40,8 +42,6 @@ The evaluation on the SK hynix cluster compares LuX with unmodified Lustre basel
 | Cold-path resolution | **4.7–12.9× lower latency** | Depths 2–8; all required shared records available; resolution-only configuration. |
 | File creation with per-file `fsync` | **Up to 3.1× higher throughput** | Metadata creation workload reported in the manuscript. |
 | Read-heavy metadata workload | **8.1× higher throughput** | Stat-only workload with 192 clients. |
-
-![LuX architecture showing shared CXL metadata and MDS WAL](Documentation/lux-architecture.png)
 
 The reported testbed uses two MDSs, one object storage server (OSS), four client nodes, and a real 128 GB FPGA-based CXL 2.0 Type 3 shared-memory device. Its software is CentOS Stream 9 with Lustre 2.16 and OSD-ZFS, communicating over LNet/TCP on 1 GbE. The experiments inject 300 ns of additional memory-access latency to model persistent-memory access costs; this does not demonstrate power-failure persistence of the device.
 
