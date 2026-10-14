@@ -41,6 +41,8 @@ The evaluation on the SK hynix cluster compares LuX with unmodified Lustre basel
 | File creation with per-file `fsync` | **Up to 3.1× higher throughput** | Metadata creation workload reported in the manuscript. |
 | Read-heavy metadata workload | **8.1× higher throughput** | Stat-only workload with 192 clients. |
 
+![LuX architecture showing shared CXL metadata and MDS WAL](Documentation/lux-architecture.png)
+
 The reported testbed uses two MDSs, one object storage server (OSS), four client nodes, and a real 128 GB FPGA-based CXL 2.0 Type 3 shared-memory device. Its software is CentOS Stream 9 with Lustre 2.16 and OSD-ZFS, communicating over LNet/TCP on 1 GbE. The experiments inject 300 ns of additional memory-access latency to model persistent-memory access costs; this does not demonstrate power-failure persistence of the device.
 
 ## Code map
