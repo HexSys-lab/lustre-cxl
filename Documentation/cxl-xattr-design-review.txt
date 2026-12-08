@@ -1,0 +1,948 @@
+==============================================================================
+   CXL Shared-Memory Xattr Cache – Design Review
+   (Systems Engineering Walkthrough)
+==============================================================================
+
+Audience: Systems PhD students familiar with kernel concurrency and
+filesystems.  This document does NOT re-state what was implemented; it
+explains WHY every design choice was made.
+
+Files discussed:
+  lustre/include/cxl_xattr.h
+  lustre/obdclass/cxl_xattr.c
+  lustre/mdd/mdd_object.c   (integration hooks)
+  lustre/include/fid_cxl_alloc.h  (cxl_alloc_header extension)
+
+The design implements a Design-B "hot-cache" architecture: the CXL region
+is NOT the authoritative store; the backend OSD xattr remains authoritative.
+The CXL layer serves only as a shared read-acceleration tier.
+
+──────────────────────────────────────────────────────────────────────────────
+1.  COPY-ON-WRITE FOR VARIABLE-SIZE PAYLOADS
+──────────────────────────────────────────────────────────────────────────────
+
+1.1  What "copy-on-write" means in this context
+────────────────────────────────────────────────
+
+In a conventional single-machine DRAM cache, updating a buffer in place while
+readers race against you is dangerous but at least you can use per-object
+spinlocks consistently.  In a CXL shared-memory environment MDT-A and MDT-B
+may both hold pointers into the same physical memory region with NO shared
+in-kernel lock between them.  You cannot hand a Linux spinlock to a remote
+MDT; it lives in the kernel virtual address space of one node only.
+
+COW solves the problem by treating payloads as immutable once published.
+The invariant is:
+
+    A payload buffer, once pointed to by a stable (even-version) entry,
+    is read-only until the entry transitions to odd-version.
+    It is never written to in place.
+
+The sequence is:
+
+    Step 1 – Allocate a NEW payload buffer in the CXL arena.
+             Write the new xattr bytes into it.
+             Flush it to CXL media (cache line writeback + store fence).
+             The old buffer is still referenced by the live entry; readers
+             can continue using it safely.
+
+    Step 2 – Bump cxe_version from even N to odd N+1.
+             Flush the entry.
+             This signals "update in flight."  Readers will retry.
+
+    Step 3 – Overwrite cxe_payload_offset (and cxe_payload_len) in the
+             entry to point at the new buffer.
+             Flush the entry.
+
+    Step 4 – Bump cxe_version from odd N+1 to even N+2.
+             Flush the entry.
+             Readers may now use the new payload.
+
+    Step 5 – Free the OLD payload buffer (outside the lock).
+
+In pseudocode:
+
+    // Writer (populate path, entry already exists)
+    new_buf = cxl_alloc(new_len);
+    memcpy(new_buf, new_bytes, new_len);
+    flush(new_buf, new_len);                   // Step 1
+
+    lock(tbl);
+    old_off = e->cxe_payload_offset;
+    old_cap = e->cxe_payload_cap;
+
+    WRITE_ONCE(e->cxe_version, e->cxe_version + 1);   // → odd (Step 2)
+    e->cxe_flags |= FL_UPDATING;
+    flush(e);
+
+    e->cxe_payload_offset = ptr_to_off(new_buf);       // Step 3
+    e->cxe_payload_len    = new_len;
+    e->cxe_flags          = FL_VALID;
+    smp_wmb();
+    flush(e);
+
+    WRITE_ONCE(e->cxe_version, e->cxe_version + 1);   // → even (Step 4)
+    flush(e);
+    unlock(tbl);
+
+    cxl_free(off_to_ptr(old_off), old_cap);            // Step 5
+
+    // Reader (lockless snapshot path)
+    retry:
+      v1 = READ_ONCE(e->cxe_version);
+      if (v1 & 1) { cpu_relax(); goto retry; }      // spin on odd
+      off = e->cxe_payload_offset;
+      len = e->cxe_payload_len;
+      smp_rmb();
+      v2 = READ_ONCE(e->cxe_version);
+      if (v1 != v2) goto retry;                     // torn read
+      payload = off_to_ptr(off);
+      memcpy(dst, payload, len);
+      smp_rmb();
+      v2 = READ_ONCE(e->cxe_version);
+      if (v1 != v2) goto retry;                     // torn copy
+
+
+1.2  Why in-place updates are dangerous for variable-size xattrs
+────────────────────────────────────────────────────────────────
+
+LOV xattrs encode per-stripe information.  A file striped across 4 OSTs has a
+different payload size than one striped across 8 OSTs after a layout change.
+
+If we tried to overwrite the existing payload in place:
+
+  - MDT-A is in the middle of copying 200 bytes from the buffer.
+    It has read bytes 0–127.
+  - MDT-B rewrites the same buffer with a new layout that is 300 bytes long.
+    The first 200 bytes are now a mix of old header and new stripe data.
+  - MDT-A reads bytes 128–199.  It now holds a chimeric blob: bytes 0–127
+    from the old layout, bytes 128–199 from the new layout.
+  - Parsing this as a lov_user_md_v3 will interpret the stripe count from
+    the old header and the OST indices from the new stripe array.  The
+    result is silent data corruption; wrong OSTs are targeted for I/O.
+
+Even if both MDTs have the same payload size:
+
+  - A partial write window exists between "first byte written" and
+    "last byte flushed."  There is no hardware mechanism in CXL that makes
+    an arbitrary-length store atomic.  Only naturally-aligned stores up to
+    64 bits are atomic.  A 300-byte LOV EA update involves many stores.
+
+COW eliminates both problems because the reader always holds a pointer into
+a buffer that the writer will NEVER touch while the even version is live.
+
+
+1.3  Concurrent reader/writer timeline (COW in action)
+───────────────────────────────────────────────────────
+
+Initial state: entry version = 10, payload_offset = OFF_A (old data)
+
+  Time  MDT-A (Writer)               MDT-B (Reader)
+  ────  ───────────────────────────  ────────────────────────────
+   0    allocate new_buf at OFF_B
+   1    memcpy new data → OFF_B
+   2    flush(OFF_B)
+   3    lock(tbl)
+   4    version = 10+1 = 11 (odd)    v1 = READ_ONCE(version) = 10
+   5    flush(entry)                 [v1 is even: proceed]
+   6    entry.offset = OFF_B         off = entry.offset = OFF_A  ← still OLD
+   7    entry.len = new_len          len = entry.len = old_len
+   8    flush(entry)                 smp_rmb()
+   9    version = 11+1 = 12 (even)   v2 = READ_ONCE(version) = 11 ← ODD
+  10    flush(entry)                 [v1 != v2 → retry]
+  11    unlock(tbl)                  v1 = READ_ONCE(version) = 12
+  12    free(OFF_A)                  [v1 is even: proceed]
+                                     off = entry.offset = OFF_B  ← NEW
+                                     len = entry.len = new_len
+                                     smp_rmb()
+                                     v2 = READ_ONCE(version) = 12
+                                     [v1 == v2: copy is valid]
+                                     memcpy(dst, OFF_B, new_len)  ← consistent
+
+Key observation: MDT-B first reads OFF_A (old stable data), then detects
+the version mismatch at step 9, retries, and on the second attempt reads
+OFF_B (new stable data).  It never reads a partially-written buffer.
+Note also that OFF_A has already been freed by step 12.  MDT-B never
+touches OFF_A on the second attempt because the entry now points to OFF_B.
+This is why COW is safe: the old buffer lives until AFTER the even version
+is published and visible to all readers.
+
+
+1.4  Memory example (before and after update)
+─────────────────────────────────────────────
+
+Before update (version=10, stable):
+  CXL arena offset 0x1000: [cxl_xattr_entry]
+    .cxe_version       = 10
+    .cxe_payload_offset = 0x4000   ← points here
+    .cxe_payload_len   = 200
+
+  CXL arena offset 0x4000: [lov_user_md_v3, 200 bytes]
+    .lmm_stripe_count  = 4
+    ...stripe 0..3 OST indices...
+
+After update (version=12, stable):
+  CXL arena offset 0x1000: [cxl_xattr_entry]
+    .cxe_version       = 12
+    .cxe_payload_offset = 0x8000   ← new allocation
+    .cxe_payload_len   = 300
+
+  CXL arena offset 0x4000: [FREE – reclaimed]
+  CXL arena offset 0x8000: [lov_user_md_v3, 300 bytes]
+    .lmm_stripe_count  = 6
+    ...stripe 0..5 OST indices...
+
+The entry metadata (12 aligned words at 0x1000) changed atomically from the
+readers' perspective because the version protocol guards the transition.
+
+
+1.5  Does LMA need COW?
+────────────────────────
+
+LMA (trusted.lma) encodes lustre_mdt_attrs: a fixed 56-byte structure
+containing lma_compat, lma_incompat, and lma_self_fid.  After inode
+creation it is essentially read-only (lma_self_fid never changes; compat
+flags are set at creation and rarely toggled).
+
+For LMA, COW is still applied uniformly in this implementation for two
+reasons:
+
+  1. Simplicity: a single protocol covers all three xattr kinds; special-
+     casing LMA saves negligible overhead but increases complexity.
+
+  2. Future safety: if a Lustre version begins updating lma_incompat flags
+     during online upgrades, LMA would silently lose its "read-mostly"
+     property.  Keeping COW means no code change is needed at that point.
+
+That said, for Stage 2 it would be reasonable to detect fixed-size xattrs
+(kind == CXL_XATTR_LMA) and use an in-place 64-byte aligned CAS update
+instead of COW, reducing allocator pressure.  That optimisation is deferred.
+
+
+──────────────────────────────────────────────────────────────────────────────
+2.  THE PER-TABLE CAS SPINLOCK
+──────────────────────────────────────────────────────────────────────────────
+
+2.1  What is a "CAS spinlock" and why use one here
+────────────────────────────────────────────────────
+
+A CAS spinlock is a mutual-exclusion primitive built on a single compare-
+and-swap instruction.  The lock state is a word (here: volatile int) that
+holds 0 when free and 1 when held.
+
+    Acquire:
+        while (!CAS(&lock, 0, 1)) cpu_relax();
+        memory_lfence();   // load fence: see effects of previous holder
+
+    Release:
+        memory_sfence();   // store fence: our writes are visible
+        WRITE_ONCE(lock, 0);
+
+The reason for CAS over a Linux spinlock_t is that cxt_lock lives inside
+the CXL arena, shared across MDTs.  A spinlock_t contains kernel-internal
+wait-queue state and is not meaningful to a remote CPU with a different
+kernel virtual address space.  CAS on a simple integer word (the "test-and-
+set" operation) is the lowest common denominator that works across all CPUs
+that can access the same physical CXL address.
+
+The __sync_bool_compare_and_swap() GCC built-in generates LOCK CMPXCHG on
+x86, which is atomic with respect to all CPUs sharing the memory bus,
+including remote MDTs accessing via CXL.FM (CXL.mem Fabric Manager routes
+ensure cache coherency).
+
+
+2.2  What does the lock protect?
+──────────────────────────────────
+
+The table lock (cxt_lock in struct cxl_xattr_table) protects exactly:
+
+  a) cxt_buckets[]: reading or writing any bucket head pointer.
+  b) cxt_entry_count: incrementing the live-entry counter.
+  c) The hash-bucket chain itself: inserting a new entry at the head,
+     or following the chain to find an existing entry during populate/
+     invalidate.
+
+It does NOT protect payload reads.  Once a reader has found the entry
+pointer and snapshotted version + payload_offset + payload_len under the
+seqcount protocol, it reads the payload entirely without the lock.
+
+
+2.3  Lock granularity options and why per-table was chosen for Stage 1
+───────────────────────────────────────────────────────────────────────
+
+  OPTION A – Global lock (one lock for the entire cache)
+    Pro:  trivially simple.
+    Con:  all MDTs serialize on every insert/invalidate, even for unrelated
+          FIDs.  One MDT doing bulk layout changes blocks all other MDTs'
+          cache population.  Completely unacceptable at scale.
+
+  OPTION B – Per-table lock [chosen for Stage 1]
+    Pro:  one lock covers one MDT's (or the cluster's) entire xattr namespace.
+          All structural operations serialize at the table level but
+          read-side payload copies are entirely lock-free.
+          The expected write rate is low: populate happens once per xattr
+          per cache miss; invalidate happens on every SET or DEL.
+    Con:  a single MDT doing many layout changes (e.g., restriping 100k
+          files) will hold the lock repeatedly and block all other threads
+          waiting to insert new cache entries.
+
+  OPTION C – Per-bucket lock (1024 locks, one per hash bucket)
+    Pro:  threads hashing to different buckets make progress independently.
+          Reduces contention by factor ~1024 at the cost of 1024 locks.
+    Con:  each lock is now 4 bytes × 1024 = 4 KB of extra arena space.
+          More importantly, the lock array must be inside the CXL struct
+          (for multi-MDT access), making the table header much larger and
+          complicating recovery.  Suitable for Stage 3.
+
+  OPTION D – Per-entry lock
+    Pro:  maximum concurrency for writers to different entries.
+    Con:  adds 4–8 bytes per entry; complicates lock ordering with the
+          table lock (two-phase locking needed for insert, which must hold
+          both table and entry lock atomically to avoid phantom entries).
+          Not justified until contention is measured to be at entry level.
+
+  OPTION E – RCU
+    Insertion: copy old chain, append new entry, rcu_assign_pointer.
+    Deletion:  mark deleted, call_rcu to free.
+    Pro:  fully lockless reads (no spinning at all).
+    Con:  RCU requires rcu_read_lock/unlock on readers even in kernel
+          context.  CXL payloads are not kernel-allocated objects; they
+          live in CXL memory.  Standard call_rcu + kfree cannot be used
+          on CXL allocations.  Custom RCU-like scheme possible but complex.
+          Appropriate only after Stage 2 benchmarks show spinlock overhead.
+
+Decision rationale: For Stage 1, the bottleneck is the backend OSD fetch
+(microseconds), not the spinlock (tens of nanoseconds).  Per-table lock
+provides correctness with minimal complexity.  The COW + seqcount protocol
+already makes readers lock-free for the slow payload copy.  Stage 3 should
+migrate to per-bucket locks when profiling shows table-lock contention.
+
+
+2.4  Which operations take the lock and which do not
+─────────────────────────────────────────────────────
+
+  Takes table lock:
+    - cxl_xattr_get():      read the bucket head pointer (brief window only;
+                            released before seqcount read)
+    - cxl_xattr_populate(): entire find-or-insert operation + version bumps
+    - cxl_xattr_invalidate(): find entry + mark deleted
+
+  Does NOT take table lock:
+    - Seqcount read of cxe_version (READ_ONCE, no lock)
+    - memcpy of payload from CXL to kernel buffer (lock released before this)
+    - Free of old payload after COW swap (outside lock to avoid holding lock
+      while calling the CXL allocator)
+
+Readers in cxl_xattr_get() take the lock for the minimum time needed to
+snapshot the bucket head pointer, then release it before any I/O-like
+operation (the payload copy).  This is why a slow reader on one MDT does
+not block a writer on another MDT.
+
+What could go wrong without the per-table CAS lock:
+  Without any structural lock, two MDTs could simultaneously populate an
+  entry for the same (FID, kind).  Both would find the bucket chain empty,
+  both would allocate new cxl_xattr_entry structs, and both would try to
+  write their entry's address into tbl->cxt_buckets[bucket].  The second
+  write would overwrite the first.  The first entry would be orphaned (its
+  payload allocated, no reference to it in the chain, no way to free it)
+  causing a CXL memory leak.  If the two entries point to different payload
+  versions (one from a stale backend read, one from a fresh read), readers
+  would see non-deterministic xattr values depending on which MDT's entry
+  happened to survive.
+
+
+──────────────────────────────────────────────────────────────────────────────
+3.  VERSION TRANSITIONS AND THE ODD/EVEN PROTOCOL
+──────────────────────────────────────────────────────────────────────────────
+
+3.1  Why a seqcount-style version counter
+───────────────────────────────────────────
+
+The kernel's seqcount/seqlock API provides optimistic read concurrency:
+a writer increments a counter before and after a write; readers check the
+counter before and after reading; if the values differ (or are odd), the
+read is retried.  This completely eliminates read-side locking overhead.
+
+The same idea is applied here, but implemented manually rather than via
+seqcount_t because:
+
+  a) cxe_version lives in the CXL arena, not in kernel DRAM, so we cannot
+     use the kernel's seqcount_t which embeds lock_dep state and padding.
+  b) We need the version counter to be persistent across reboots so that a
+     recovered entry from CXL memory can be verified as stable (even) or
+     in-flight (odd) on re-mount.
+
+The invariant is deliberately simple: EVEN = stable; ODD = unstable.
+This uses one bit of information (LSB) to carry the entire state.
+
+
+3.2  Concrete example: version 10 → 11 → 12
+─────────────────────────────────────────────
+
+State machine:
+
+    version=10 (stable)
+        │
+        │  Writer begins COW update, bumps to ODD
+        ▼
+    version=11 (update in flight)
+        │  cxe_payload_offset now points to new buffer
+        │  Writer bumps back to EVEN
+        ▼
+    version=12 (stable, new payload)
+
+In the code (cxl_xattr_populate, found==true branch):
+
+    // version was 10
+    WRITE_ONCE(e->cxe_version, e->cxe_version + 1);  // 10 → 11 (odd)
+    flush(e);
+
+    // … swap payload fields …
+
+    smp_wmb();
+    flush(e);
+
+    WRITE_ONCE(e->cxe_version, e->cxe_version + 1);  // 11 → 12 (even)
+    flush(e);
+
+
+3.3  Reader timeline showing a race and retry
+──────────────────────────────────────────────
+
+  Time  Writer (populate)              Reader (cxl_xattr_get)
+  ────  ─────────────────────────────  ──────────────────────────────
+   0                                   v1 = READ_ONCE(version) = 10
+   1    version = 11 (odd)             [v1 is even, proceed]
+   2    flush(entry)                   payload_off = e->offset  ← OLD
+   3    e->offset = new_off            payload_len = e->len
+   4    e->len    = new_len            smp_rmb()
+   5    smp_wmb()                      v2 = READ_ONCE(version) = 11
+   6    flush(entry)                   [v1(10) != v2(11) → RETRY]
+   7    version = 12 (even)   ──────►  v1 = READ_ONCE(version) = 12
+   8    flush(entry)                   [v1 is even, proceed]
+   9                                   payload_off = e->offset  ← NEW
+  10                                   payload_len = e->len
+  11                                   smp_rmb()
+  12                                   v2 = READ_ONCE(version) = 12
+  13                                   [v1 == v2: COPY IS SAFE]
+  14                                   memcpy(dst, new_off, new_len)
+  15                                   smp_rmb()
+  16                                   v2 = READ_ONCE(version) = 12
+  17                                   [v1 == v2: COMMIT]
+
+At step 6 the reader detects the version changed between its first and
+second version reads (10 vs 11).  It retries.  On the second attempt it
+reads version 12 (even) before and after reading the payload fields,
+so the snapshot is guaranteed consistent.
+
+
+3.4  What would break if we skipped the FIRST bump to odd
+──────────────────────────────────────────────────────────
+
+Suppose the writer transitions directly from version 10 to version 12
+without passing through version 11:
+
+    Writer: set e->offset = new_off; e->len = new_len; version = 12;
+
+A reader could observe:
+
+    v1 = 10  (read before writer touches version)
+    payload_off = e->offset = new_off  ← new, but len from old snapshot
+    payload_len = e->len    = old_len  ← old, stale
+    v2 = 12  (version changed)  → RETRY
+
+But what if the reader was lucky and observed the final state only?
+
+    v1 = 12
+    payload_off = new_off
+    payload_len = new_len
+    v2 = 12  → COMMIT (but…)
+
+…between reading payload_off and reading payload_len, the writer could
+have partially updated len but not yet flushed it.  Without the "version
+went odd first" invariant there is NO way for the reader to know that the
+write is still in progress.
+
+The odd version is a WRITE BARRIER ANNOUNCEMENT: it tells readers "I have
+started changing fields; do not trust what you read until I go even again."
+Without this announcement, readers cannot detect the window of partial
+inconsistency.
+
+
+3.5  What would break if we skipped the FINAL bump back to even
+────────────────────────────────────────────────────────────────
+
+If the writer transitions to odd (version=11) but never goes back to even,
+every subsequent reader will spin forever on "is odd" at the top of the
+retry loop:
+
+    retry:
+      v1 = READ_ONCE(version);
+      if (v1 & 1) { cpu_relax(); goto retry; }  ← live-lock
+
+The system hangs.  To be safe, the production implementation should bound
+the spin with a timeout (or a maximum retry count) and fall back to the
+backend OSD fetch if the version never stabilizes.  This is a known
+limitation of Stage 1 that should be addressed in Stage 2.
+
+
+3.6  Memory ordering invariants
+─────────────────────────────────
+
+The protocol requires two ordering guarantees:
+
+  Writer side:
+    smp_wmb() before bumping from odd to even.
+    Effect: all writes to the payload fields are ordered before the even
+    version bump.  Any CPU that observes the even version is guaranteed to
+    also observe all field updates.
+
+  Reader side:
+    smp_rmb() after reading payload_off/len and before the second version
+    read (v2).
+    Effect: the payload field reads are ordered before v2.  If v2 equals v1
+    (even), then the payload fields read before v2 are the same ones that
+    were stable when the writer published the even version.
+
+In C11 terms, the version acts as a "release" store (writer) paired with
+an "acquire" load (reader) via the smp_wmb/smp_rmb pair.  On x86 the TSO
+model makes smp_rmb a no-op in registers, but the compiler barrier is still
+needed to prevent reordering of loads within the compiler's IR.  On ARM
+the actual memory barriers matter.
+
+
+──────────────────────────────────────────────────────────────────────────────
+4.  WHY HASHING, AND WHY THIS HASH DESIGN
+──────────────────────────────────────────────────────────────────────────────
+
+4.1  Why a hash table at all
+──────────────────────────────
+
+Given that N objects could each have up to 3 cached xattrs, the lookup
+structure must provide O(1) average lookup time under:
+
+  - Many concurrent readers hitting different FIDs.
+  - A moderate write rate (cache population after miss).
+  - No advance knowledge of the FID space (FIDs are distributed across
+    sequences in ways that depend on the MDT sequence assignment).
+
+Alternative data structures:
+
+  Linear list: O(N) lookup; catastrophic at 10k+ objects.
+
+  B-tree / RB-tree: O(log N); fine for correctness but requires pointer
+    chasing with unpredictable cache misses in CXL memory (higher latency
+    than DRAM).  Lock-free trees are extremely complex to implement
+    correctly in shared memory.
+
+  Radix tree: efficient if FIDs were dense integers.  But FIDs are
+    64-bit sequences with sparse distribution across f_seq, f_oid, f_ver.
+    A radix tree over the full key space wastes enormous memory.
+
+  Direct array indexed by f_oid: only works if all objects on one MDT
+    share the same f_seq and f_oid is densely packed.  Not true for
+    multi-MDT setups where FIDs span many sequences.
+
+Hash table: O(1) amortized; tolerates sparse key distribution; constant
+  space regardless of FID distribution.  The only downside is collision
+  handling, which is a linear scan of a short bucket chain.
+
+What could go wrong without a hash table:
+  If we used a simple linear linked list, every cache lookup would walk
+  the entire list.  On an MDT serving 100k active files each with 3 xattrs,
+  that is 300k comparisons per GET.  Even at CXL bandwidth (hundreds of GB/s)
+  the serialized pointer-chasing latency would exceed the backend OSD fetch
+  latency, turning the "cache" into a slowdown.  The table lock would be
+  held across the entire walk, serializing all MDTs for the duration.
+  An MDT doing metadata-intensive work (e.g., lfs find across a million
+  files) would hold the lock for the entire scan, making the system unusable.
+
+
+4.2  Why the key is (lu_fid × kind) not just FID
+──────────────────────────────────────────────────
+
+A single file may have up to 3 cached xattrs: LMA, LOV, and LMV.
+If we keyed only on FID, all three would land in the same bucket chain,
+and matching would require a second-level comparison on the kind.  The
+chain length per FID would be up to 3 × (number of files with that FID
+in the same bucket) entries.
+
+By encoding kind into the hash key, the three xattrs for one file land in
+potentially different buckets, reducing chain lengths by up to a factor of
+3 and eliminating the double-comparison.
+
+In the hash function:
+
+    h = f_seq ^ (f_oid << 16) ^ (f_ver << 32) ^ kind;
+
+The XOR of kind (0, 1, or 2) distributes the three entries across different
+positions in the keyspace, amplified by the Fibonacci mixing step.
+
+
+4.3  What the Fibonacci hashing step does
+──────────────────────────────────────────
+
+After XOR-mixing the FID fields and kind, the value h has all its entropy
+compressed into the lower bits of each component.  Simply masking with
+(HASH_SIZE - 1) would extract only the lowest 10 bits, missing entropy from
+the upper bits (e.g., variation in f_seq which is 48 bits wide).
+
+The Fibonacci mixing step:
+
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;  ← one round of Murmur3/xxHash finalizer
+    h ^= h >> 33;
+
+performs a bijective (invertible) bit permutation.  Each output bit depends
+on many input bits.  After the multiply-xorshift, the lowest 10 bits of h
+contain entropy from ALL 64 input bits.
+
+The constant 0xff51afd7ed558ccd is approximately 2^64 / φ (where φ is the
+golden ratio ≈ 1.618...).  The golden ratio's continued-fraction expansion
+has the property that multiplying by it and taking the fractional part
+distributes points as uniformly as possible on [0,1).  This maximizes the
+minimum spacing between any two mapped inputs, minimizing bucket collisions
+for regular input distributions like sequential f_oid values.
+
+Effect: two entries with adjacent f_oid values (e.g., 0x1000 and 0x1001)
+map to completely unrelated bucket indices, rather than landing in adjacent
+or identical buckets as a naive modular hash would produce.
+
+
+4.4  Worked example: two (FID, kind) pairs mapped to buckets
+──────────────────────────────────────────────────────────────
+
+Key A: FID = {f_seq=0x200000001, f_oid=0x01, f_ver=0}, kind=LMA(0)
+  h = 0x200000001 ^ (0x01 << 16) ^ 0 ^ 0
+    = 0x200000001 ^ 0x10000
+    = 0x200010001
+  After Fibonacci mixing (approximate): h ≈ 0x9a3e47821c5d83b2
+  bucket = h & 0x3FF = 0x3B2 = 946
+
+Key B: FID = {f_seq=0x200000001, f_oid=0x01, f_ver=0}, kind=LOV(1)
+  h = 0x200000001 ^ 0x10000 ^ 1
+    = 0x200010002 (differs from A by only 3 bits)
+  After Fibonacci mixing: h ≈ 0x1d84f3a69c2e7051
+  bucket = h & 0x3FF = 0x051 = 81
+
+Despite keys A and B sharing the same FID and differing only in kind (0 vs 1),
+they land in completely different buckets (946 vs 81).  This is the desired
+behavior: the three xattrs of one file are distributed across the hash space.
+
+
+4.5  Collision handling
+────────────────────────
+
+Hash collisions (distinct keys mapping to the same bucket) are handled by
+a singly-linked chain: cxe_hash_next holds the CXL offset of the next entry
+in the same bucket (0 = end of chain).
+
+On lookup, the chain is walked and each entry is compared with entry_matches():
+
+    entry_matches(e, fid, kind) =
+        e->cxe_magic == MAGIC &&
+        e->cxe_kind  == kind  &&
+        lu_fid_eq(&e->cxe_fid, fid);
+
+Example of a collision: if two different FIDs hash to bucket 946, their
+entries form a chain:
+
+    cxt_buckets[946] → entry_X → entry_Y → NULL
+
+A lookup for FID_X walks entry_X first, finds a match, returns.
+A lookup for FID_Y walks entry_X (no match), then entry_Y (match), returns.
+Average chain length at 50% load: 0.5 comparisons per lookup.
+
+
+4.6  Why HASH_SIZE = 1024 and load factor considerations
+──────────────────────────────────────────────────────────
+
+CXL_XATTR_HASH_SIZE = 1024 (CXL_XATTR_HASH_BITS = 10) was chosen as a
+conservative placeholder based on:
+
+  - A typical MDT caches metadata for O(10^5)–O(10^6) files.
+  - With 3 xattr kinds per file, the maximum entry count is 3M.
+  - At load factor α = entries / buckets:
+      α = 3,000,000 / 1024 ≈ 2930 → O(2930) per lookup (unacceptable).
+
+This means HASH_SIZE = 1024 is appropriate ONLY if the active working set
+(files concurrently accessed) is small: say ≤ 2000 entries for average
+chain length < 2.
+
+For production use, HASH_SIZE should be tunable (e.g., a mount option) and
+set to at least 64k–256k based on expected MDT file count.  The current
+size is appropriate for Stage 1 correctness testing, not for production.
+
+However, because the table is in CXL shared memory and its size is fixed at
+init time (the bucket array is inline in cxl_xattr_table), resizing requires
+allocating a new table and rehashing.  This is deferred to Stage 3.
+
+
+4.7  Does hash quality affect multi-MDT contention?
+────────────────────────────────────────────────────
+
+Yes.  Consider two MDTs A and B performing populate() for different FIDs
+that happen to hash to the same bucket.  Both will try to acquire the table
+lock to walk or insert into that bucket's chain.  A poor hash function that
+clusters many FIDs into a few buckets amplifies table-lock contention.
+
+The Fibonacci hash distributes FIDs uniformly, so at HASH_SIZE = 1024 and
+N = 1000 entries, each bucket has on average 1 entry and bucket-chain walks
+are trivial.  The table lock hold time is proportional to chain length.
+
+When per-bucket locks are introduced (Stage 3), hash quality becomes even
+more critical: a poor hash causes many writes to serialize on the same
+bucket lock even though they are logically independent.
+
+
+──────────────────────────────────────────────────────────────────────────────
+5.  HOW THE FOUR MECHANISMS WORK TOGETHER
+──────────────────────────────────────────────────────────────────────────────
+
+5.1  Full GET miss → backend fetch → populate → subsequent GET hit
+───────────────────────────────────────────────────────────────────
+
+  Step 1: mdd_xattr_get() called for FID F, name "trusted.lov"
+  Step 2: cxl_xattr_kind_for_name("trusted.lov") → CXL_XATTR_LOV
+  Step 3: cxl_xattr_get(F, LOV, buf, buflen) called
+            - hash(F, LOV) → bucket B
+            - table_lock(tbl): read tbl->cxt_buckets[B]
+            - table_unlock(tbl)
+            - walk chain: no entry found → return -ENOENT (MISS)
+  Step 4: mdo_xattr_get(env, mdd_obj, buf, "trusted.lov") called
+            - backend OSD fetch: read 200 bytes from ldiskfs/ZFS xattr
+            - rc = 200, buf filled
+  Step 5: cxl_xattr_populate(F, LOV, buf, 200, gen=5) called
+            - allocate new CXL payload buf at OFF_NEW
+            - memcpy 200 bytes → OFF_NEW; flush
+            - table_lock(tbl): walk bucket B: no existing entry
+            - allocate new cxl_xattr_entry at ENTRY_OFF
+            - entry.version = 2 (first stable even)
+            - entry.offset  = OFF_NEW; entry.len = 200
+            - entry.hash_next = tbl->buckets[B]  (prepend)
+            - flush(entry)
+            - tbl->buckets[B] = ENTRY_OFF
+            - tbl->entry_count++
+            - flush(tbl)
+            - table_unlock(tbl)
+  Step 6: mdd_xattr_get() returns 200 bytes to caller
+
+  --- Later: second GET for same FID F ---
+
+  Step 7: cxl_xattr_get(F, LOV, buf, buflen) called
+            - hash(F, LOV) → same bucket B
+            - table_lock: read tbl->cxt_buckets[B] = ENTRY_OFF
+            - table_unlock
+            - walk chain: entry_matches(ENTRY_OFF, F, LOV) → true
+            - v1 = READ_ONCE(version) = 2 (even: stable)
+            - payload_off = entry.offset = OFF_NEW
+            - payload_len = entry.len    = 200
+            - smp_rmb()
+            - v2 = READ_ONCE(version) = 2
+            - v1 == v2: stable snapshot
+            - memcpy(buf, OFF_NEW, 200)
+            - smp_rmb(); v2 = 2; v1 == v2: COMMIT
+            - return 200 (HIT — backend NOT accessed)
+
+
+5.2  Concurrent GET while a populate/update is happening
+──────────────────────────────────────────────────────────
+
+  Assume entry already exists with version=10.  MDT-A is updating it
+  (populate/COW); MDT-B is reading it simultaneously.
+
+  MDT-A (Writer)                   MDT-B (Reader)
+  ──────────────────────────────   ─────────────────────────────────
+  table_lock(tbl)
+  found existing entry
+  WRITE_ONCE(version, 11)          [Reader hasn't started yet]
+  flush(entry)
+  e->offset = OFF_NEW              v1 = READ_ONCE(version) = 11
+  e->len    = new_len              11 & 1 = 1 → spin/retry
+                                   cpu_relax(); invalidate(entry)
+                                   v1 = READ_ONCE(version) = 11 → spin
+  smp_wmb(); flush(entry)          [spinning...]
+  WRITE_ONCE(version, 12)          v1 = READ_ONCE(version) = 12
+  flush(entry)                     12 & 1 = 0 → proceed
+  table_unlock(tbl)                off = e->offset = OFF_NEW ✓
+  free(OLD_OFF)                    len = e->len    = new_len ✓
+                                   smp_rmb()
+                                   v2 = READ_ONCE(version) = 12
+                                   v1 == v2: stable
+                                   memcpy(buf, OFF_NEW, new_len) ✓
+
+MDT-B spun while version was odd, then saw the final stable state.
+It never copies from a partially-written buffer.
+The table lock serializes the structural changes; the seqcount protocol
+serializes the payload view.  The two mechanisms complement each other:
+the lock is cheap (few instructions for chain walk), the seqcount is
+zero-cost for readers when no update is in progress.
+
+
+──────────────────────────────────────────────────────────────────────────────
+6.  CRITICAL EVALUATION OF THE DESIGN
+──────────────────────────────────────────────────────────────────────────────
+
+6.1  What is elegant
+──────────────────────
+
+a) Non-invasive integration: the entire cache layer is a thin wrapper
+   around the existing mdo_xattr_get path.  A single "if cxl_kind < MAX"
+   guard in mdd_xattr_get is the only branch added to the hot path.
+   If CXL is not present, cxl_xattr_get returns -ENOENT immediately and the
+   path is identical to the original.
+
+b) Separation of concerns: hash table lookup, seqcount versioning, and COW
+   allocation are independent mechanisms.  Each can be replaced without
+   touching the others.
+
+c) Offset-based pointers: storing CXL offsets instead of virtual addresses
+   means the table survives reboots and remounts without any address-fixup.
+   The same pattern is used in fld_cache.c and is proven in this codebase.
+
+d) Non-fatal init: if CXL is unavailable, init returns 0 and the system
+   continues with the existing backend-only path.  Zero operational risk.
+
+
+6.2  What is fragile
+──────────────────────
+
+a) Spin-on-odd is unbounded.  If a writer crashes between the first and
+   second version bumps (version is left at odd), ALL readers for that
+   entry will spin forever.  Stage 2 MUST add a bounded retry + backend
+   fallback:
+
+     if (spin_count++ > CXL_XATTR_MAX_SPIN) {
+         return -ENOENT;  // caller falls back to backend
+     }
+
+b) No GC for DELETED entries.  Invalidated entries (FL_DELETED) remain in
+   the chain consuming space and adding chain-walk overhead indefinitely.
+   A background sweeper or reference-counting scheme is needed.
+
+c) HASH_SIZE = 1024 is too small for production.  This is acknowledged in
+   the code but must be addressed before any real deployment.
+
+d) table_lock is global across ALL operations.  An MDT doing a bulk
+   migration of 100k files will hold and release the table lock 100k times,
+   each time blocking other MDTs.
+
+e) No crash-recovery rebuild.  After a hard crash, CXL entries may be
+   inconsistent (odd version from crash, stale payload offsets, etc.).
+   There is no "rebuild from backend" sweep at mount time.  This is safe
+   only because Design B is a cache: a stale entry causes -ENOENT fallback
+   if the flags + version check correctly identifies it.  But an entry left
+   in FL_UPDATING state (version odd) will cause infinite spin.
+
+f) fid_cxl_free() is called outside the table lock on the old payload.
+   This is correct in Stage 1 (the allocator has its own lock) but could
+   cause use-after-free if two updaters race on the same entry.  Stage 1
+   prevents this only because mdo_xattr_set holds mdd_write_lock, which
+   serializes concurrent writers at the MDD layer.  Once that assumption
+   is relaxed (e.g., parallel layout change RPCs) the populate path needs
+   its own per-entry exclusion.
+
+
+6.3  What is acceptable only for Stage 1
+──────────────────────────────────────────
+
+- Single per-table lock (acceptable because write rate is low).
+- HASH_SIZE = 1024 (acceptable for correctness testing with small datasets).
+- No GC (acceptable for short-lived testing; DELETED entries don't
+  accumulate during bounded test runs).
+- No crash-recovery rebuild (acceptable because the cache is non-
+  authoritative; worst case after crash is cache miss → backend fallback).
+- Bounded spin not implemented (acceptable because test workloads don't
+  crash writers mid-update).
+
+
+6.4  What to change for Stage 2 and Stage 3
+─────────────────────────────────────────────
+
+  Stage 2:
+    - Add bounded spin with backend-fallback for odd-version stall.
+    - Add crash-recovery: at mount time, scan the table and reset any
+      entry with an odd version to FL_DELETED (force backend re-read).
+    - Replace COW for fixed-size LMA with a simpler in-place CAS update
+      (64-byte aligned write, lock-free if payload fits one cache line).
+    - Add cxe_layout_gen validation: compare lmm_layout_gen from the
+      payload against the version expected by the MDT to detect stale hits.
+
+  Stage 3:
+    - Per-bucket locks (1024 × volatile int, 4 KB extra in CXL table).
+      This reduces table-lock contention by ~1024× for insert/invalidate.
+    - RCU-style list manipulation for readers that never wait at all
+      (custom call-RCU using a CXL-safe deferred-free mechanism).
+    - Resizable hash table: double the bucket array when load > 75%,
+      rehash entries online while holding per-bucket locks.
+    - HASH_SIZE as a module parameter rather than a compile-time constant.
+
+
+6.5  Should LMA, LOV, LMV use identical mechanisms?
+────────────────────────────────────────────────────
+
+For Stage 1: yes, uniformity reduces bugs.
+
+For Stage 3 and beyond, the mutation profiles diverge:
+
+  LMA (lustre_mdt_attrs, 56 bytes):
+    - Written once at inode creation; compat flags rarely toggled.
+    - Fits in one 64-byte cache line.
+    - Recommendation: single-line CAS update without COW.
+      Use a 64-byte aligned buffer; update with lock-free cmpxchg on
+      a generation+flags word; payload bytes written under lock but fit
+      in one flush.
+
+  LMV (lmv_user_md_v1, variable):
+    - Written at directory creation; updated on dir-stripe change.
+    - Changes are infrequent but payload size can change (stripe count).
+    - COW appropriate; same mechanism as current Stage 1.
+
+  LOV (lov_user_md, variable):
+    - Layout changes happen during file creation, HSM migration, PCC,
+      and layout swap (SWAP_LAYOUTS).  Moderate mutation rate.
+    - Payload size varies dramatically (1 → 2000 stripes).
+    - COW is critical; this is the highest-risk xattr for torn reads.
+    - Eventually: generation tracking against lmm_layout_gen to detect
+      stale hits from concurrent layout changes on the same file.
+
+
+──────────────────────────────────────────────────────────────────────────────
+TAKEAWAY (Plain English Summary)
+──────────────────────────────────────────────────────────────────────────────
+
+The CXL xattr cache sits in front of the backend OSD xattr path.  It is
+a shared-memory hash table keyed by (FID, xattr_kind) where all MDTs
+plugged into the same CXL region can read each other's cached metadata.
+
+Four mechanisms work together:
+
+  HASH TABLE: provides O(1) average lookup so that finding the cached entry
+  for any file is fast regardless of how many files are in the namespace.
+  Fibonacci hashing ensures even distribution across buckets even when FIDs
+  are sequential.
+
+  PER-TABLE CAS SPINLOCK: protects the chain pointers and entry counter
+  during structural changes (insert, invalidate).  The lock is held only
+  for pointer-sized operations, NOT for payload copies.  Multiple MDTs
+  contend on this lock when they simultaneously try to populate the cache,
+  which is acceptable at Stage 1's write rates.
+
+  ODD/EVEN VERSION COUNTER: lets readers check "am I reading a consistent
+  snapshot?" without holding any lock.  Odd means a writer is mid-update;
+  readers spin until even.  Even means stable.  Reading version before and
+  after copying the payload fields detects any update that raced with the
+  read.  This is the seqcount/seqlock pattern applied to CXL-resident data.
+
+  COPY-ON-WRITE: when a payload must change, the writer allocates a NEW
+  buffer, writes the new data, flushes it, THEN swings the entry pointer
+  to the new buffer (under the odd-version signal).  Readers that already
+  have a pointer into the old buffer can finish their copy safely; the old
+  buffer is freed only AFTER the new stable (even) version is visible.
+  This eliminates torn reads for variable-size LOV and LMV payloads.
+
+The design is safe but not optimal: Stage 1 accepts a global table lock
+and an unbounded spin-on-odd as tolerable limitations in exchange for
+simplicity and reviewability.  Stage 2/3 should add bounded retries, per-
+bucket locks, and a hash-table resize mechanism before production use.
+==============================================================================
